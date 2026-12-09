@@ -1,133 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-
-# ───────────────────────────── 0. self-bootstrap (curl | bash) ───────
-# Allows running directly via:
-#   curl -fsSL https://raw.githubusercontent.com/DipuKumar1997/dev-kit-install/main/install.sh | bash
-# with zero extra bootstrap files. If supporting files (lib/ui.sh, compose.yaml)
-# are not present alongside this script, download/extract the kit first and re-exec.
-_self_bootstrap() {
-  local script_path="${BASH_SOURCE[0]:-}"
-  local candidate_dir=""
-  if [[ -n $script_path && -f $script_path ]]; then
-    candidate_dir="$(cd -- "$(dirname -- "$script_path")" && pwd)"
-  fi
-
-  if [[ -n $candidate_dir && -f "$candidate_dir/lib/ui.sh" && -f "$candidate_dir/compose.yaml" ]]; then
-    KIT_DIR="$candidate_dir"
-    return 0
-  fi
-
-  # Reconnect stdin to /dev/tty so interactive prompts work when piped via `curl ... | bash`
-  if [[ ! -t 0 && -e /dev/tty ]]; then
-    exec </dev/tty
-  fi
-
-  local infra_repo="${EDUINNOVATE_INFRA_REPO:-DipuKumar1997/dev-kit-install}"
-  local infra_ref="${EDUINNOVATE_INFRA_REF:-main}"
-  local target_base="${EDUINNOVATE_KIT_DIR:-/opt/eduinnovate-kit}"
-  local gh_user="${GITHUB_USER:-}"
-  local gh_token="${GITHUB_TOKEN:-}"
-
-  printf '\033[1;36m==>\033[0m Bootstrapping Eduinnovate deployment kit...\n'
-  for req in curl tar; do
-    command -v "$req" >/dev/null 2>&1 || {
-      printf '\033[1;31m[ERROR]\033[0m Missing required command: %s\n' "$req" >&2
-      exit 1
-    }
-  done
-
-  local tmp_dir tmp_tar http_code
-  tmp_dir="$(mktemp -d /tmp/eduinnovate-bootstrap.XXXXXX)"
-  tmp_tar="$tmp_dir/kit.tar.gz"
-  trap 'rm -rf "$tmp_dir"' RETURN
-
-  while true; do
-    local api_url="https://api.github.com/repos/${infra_repo}/tarball/${infra_ref}"
-    local curl_args=(-sSL -w '%{http_code}' -o "$tmp_tar" -H 'Accept: application/vnd.github+json')
-    [[ -z $gh_token ]] || curl_args+=(-H "Authorization: Bearer $gh_token")
-
-    http_code="$(curl "${curl_args[@]}" "$api_url" 2>/dev/null || echo '000')"
-    if [[ $http_code == '200' ]] && tar -tzf "$tmp_tar" >/dev/null 2>&1; then
-      break
-    fi
-
-    if [[ $http_code == '401' || $http_code == '403' || $http_code == '404' ]]; then
-      printf '\033[1;33m[WARN]\033[0m  Cannot access infrastructure repository \033[1m%s\033[0m (HTTP %s — private or not found).\n' "$infra_repo" "$http_code"
-    else
-      printf '\033[1;33m[WARN]\033[0m  Failed to download repository \033[1m%s\033[0m (HTTP %s).\n' "$infra_repo" "$http_code"
-    fi
-
-    if [[ ! -t 0 ]]; then
-      printf '\033[1;31m[ERROR]\033[0m Non-interactive session. Export GITHUB_TOKEN (and optionally EDUINNOVATE_INFRA_REPO) and retry.\n' >&2
-      exit 1
-    fi
-
-    local in_repo in_user in_token
-    read -rp "? Infrastructure repository (owner/repo) [$infra_repo]: " in_repo || exit 1
-    [[ -z $in_repo ]] || infra_repo="${in_repo#https://github.com/}"
-    infra_repo="${infra_repo%.git}"
-
-    read -rp "? GitHub username${gh_user:+ [$gh_user]}: " in_user || exit 1
-    [[ -z $in_user ]] || gh_user="$in_user"
-
-    read -rsp "? GitHub Personal Access Token (PAT): " in_token || exit 1
-    printf '\n'
-    [[ -n $in_token ]] && gh_token="$in_token"
-    [[ -n $gh_token ]] || {
-      printf '\033[1;31m[ERROR]\033[0m Personal Access Token is required to access a private repository.\n' >&2
-      exit 1
-    }
-  done
-
-  mkdir -p "$tmp_dir/extracted"
-  tar -xzf "$tmp_tar" --strip-components=1 -C "$tmp_dir/extracted"
-
-  local extracted_kit=""
-  if [[ -f "$tmp_dir/extracted/install.sh" && -f "$tmp_dir/extracted/compose.yaml" ]]; then
-    extracted_kit="$tmp_dir/extracted"
-  else
-    local found_compose
-    found_compose="$(find "$tmp_dir/extracted" -maxdepth 3 -name 'compose.yaml' | head -n1)"
-    [[ -n $found_compose ]] && extracted_kit="$(dirname "$found_compose")"
-  fi
-
-  [[ -n $extracted_kit && -f "$extracted_kit/install.sh" && -f "$extracted_kit/lib/ui.sh" ]] || {
-    printf '\033[1;31m[ERROR]\033[0m Downloaded archive from %s does not contain a valid deployment kit.\n' "$infra_repo" >&2
-    exit 1
-  }
-
-  # Install/refresh kit files on disk while preserving any existing .env, backups, or CREDENTIALS.txt
-  if [[ $EUID -ne 0 ]]; then
-    sudo mkdir -p "$target_base"
-    sudo cp -a "$extracted_kit/." "$target_base/"
-    sudo chmod +x "$target_base/install.sh"
-    [[ ! -f "$target_base/uninstall.sh" ]] || sudo chmod +x "$target_base/uninstall.sh"
-    # Reuse the entered PAT for ghcr.io so the operator is not prompted twice
-    if [[ -n $gh_user && -n $gh_token ]] && command -v docker >/dev/null 2>&1; then
-      printf '%s' "$gh_token" | sudo docker login ghcr.io -u "$gh_user" --password-stdin >/dev/null 2>&1 || true
-    fi
-    rm -rf "$tmp_dir"
-    trap - RETURN
-    printf '\033[1;32m[SUCCESS]\033[0m Deployment kit ready in %s\n\n' "$target_base"
-    exec sudo bash "$target_base/install.sh" "$@" </dev/tty
-  else
-    mkdir -p "$target_base"
-    cp -a "$extracted_kit/." "$target_base/"
-    chmod +x "$target_base/install.sh"
-    [[ ! -f "$target_base/uninstall.sh" ]] || chmod +x "$target_base/uninstall.sh"
-    if [[ -n $gh_user && -n $gh_token ]] && command -v docker >/dev/null 2>&1; then
-      printf '%s' "$gh_token" | docker login ghcr.io -u "$gh_user" --password-stdin >/dev/null 2>&1 || true
-    fi
-    rm -rf "$tmp_dir"
-    trap - RETURN
-    printf '\033[1;32m[SUCCESS]\033[0m Deployment kit ready in %s\n\n' "$target_base"
-    exec bash "$target_base/install.sh" "$@" </dev/tty
-  fi
-}
-
-KIT_DIR=""
-_self_bootstrap "$@"
+KIT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [[ $EUID -ne 0 ]]; then exec sudo bash "$KIT_DIR/install.sh" "$@"; fi
 # shellcheck source=lib/ui.sh
 source "$KIT_DIR/lib/ui.sh"
@@ -135,8 +8,7 @@ source "$KIT_DIR/lib/ui.sh"
 # Exported shell variables would override .env inside Compose
 unset COMPOSE_PROJECT_NAME COMPOSE_FILE EDUINNOVATE_IMAGE TRAEFIK_IMAGE DOMAIN SITE_NAME ACME_EMAIL DB_ROOT_PASSWORD ADMIN_PASSWORD
 
-DEFAULT_IMAGE_REPO='ghcr.io/sanjkoshi/eduinnovate'
-IMAGE_REPO="$DEFAULT_IMAGE_REPO"
+IMAGE_REPO=ghcr.io/sanjkoshi/eduinnovate
 ENV_FILE="$KIT_DIR/.env"
 PROPS_FILE="$KIT_DIR/deploy.properties"
 LOG="$KIT_DIR/install.log"
@@ -163,7 +35,6 @@ RECOMMENDED_TAG=''
 
 # CLI override variables (empty = not explicitly set via CLI)
 CLI_MODE=''
-CLI_REPO=''
 CLI_TAG=''
 CLI_PROJECT=''
 CLI_DOMAIN=''
@@ -193,7 +64,6 @@ Modes:
   --prompts                 Use classic step-by-step interactive prompts
 
 Deployment Options:
-  --repo <image_repo>       Container repository (default: ghcr.io/sanjkoshi/eduinnovate)
   --tag <tag>               Image tag to deploy (default: auto-detected latest from GHCR)
   --project <name>          Compose project name (default: eduinnovate)
   --domain <domain>         Public domain (default: test.inovschool.com)
@@ -225,8 +95,6 @@ parse_args() {
     case "$1" in
       --mode)            [[ $# -ge 2 ]] || die '--mode requires a value'; CLI_MODE=$2; shift 2 ;;
       --mode=*)          CLI_MODE=${1#*=}; shift ;;
-      --repo)            [[ $# -ge 2 ]] || die '--repo requires a value'; CLI_REPO=$2; shift 2 ;;
-      --repo=*)          CLI_REPO=${1#*=}; shift ;;
       --tag)             [[ $# -ge 2 ]] || die '--tag requires a value'; CLI_TAG=$2; shift 2 ;;
       --tag=*)           CLI_TAG=${1#*=}; shift ;;
       --project)         [[ $# -ge 2 ]] || die '--project requires a value'; CLI_PROJECT=$2; shift 2 ;;
@@ -440,90 +308,30 @@ step_progress() {
   success "$msg (${elapsed}s)"
 }
 
-# Verify that Docker has valid, working credentials for the target GHCR repository
-ghcr_verify_access() {
-  local repo_path="${IMAGE_REPO#ghcr.io/}"
+# Check whether Docker already has saved credentials for ghcr.io
+ghcr_is_logged_in() {
   local cfg="${DOCKER_CONFIG:-/root/.docker}/config.json"
   [[ -f $cfg ]] || return 1
-
   if command -v python3 >/dev/null 2>&1; then
-    python3 - "$repo_path" "$cfg" <<'PY' >/dev/null 2>&1
-import base64, json, os, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
-
-repo, cfg_file = sys.argv[1], sys.argv[2]
+    python3 - "$cfg" <<'PY' >/dev/null 2>&1
+import json, sys
 try:
-    with open(cfg_file, "r", encoding="utf-8") as f:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
         data = json.load(f)
+    auths = data.get("auths") or {}
+    for key in ("ghcr.io", "https://ghcr.io", "https://ghcr.io/v1/", "https://ghcr.io/v2/"):
+        entry = auths.get(key)
+        if isinstance(entry, dict) and (entry.get("auth") or entry.get("identitytoken")):
+            sys.exit(0)
+    if (data.get("credHelpers") or {}).get("ghcr.io") or data.get("credsStore"):
+        sys.exit(0)
 except Exception:
-    sys.exit(1)
-
-basic_auth = None
-auths = data.get("auths") or {}
-for key in ("ghcr.io", "https://ghcr.io", "https://ghcr.io/v1/", "https://ghcr.io/v2/"):
-    entry = auths.get(key)
-    if isinstance(entry, dict):
-        if entry.get("auth"):
-            basic_auth = "Basic " + entry["auth"].strip()
-            break
-        if entry.get("username") and entry.get("password"):
-            raw = f"{entry['username']}:{entry['password']}".encode("utf-8")
-            basic_auth = "Basic " + base64.b64encode(raw).decode("ascii")
-            break
-
-if not basic_auth:
-    helper = (data.get("credHelpers") or {}).get("ghcr.io") or data.get("credsStore")
-    if helper:
-        try:
-            proc = subprocess.run([f"docker-credential-{helper}", "get"], input="ghcr.io\n", text=True, capture_output=True, timeout=5)
-            if proc.returncode == 0:
-                creds = json.loads(proc.stdout)
-                u, p = creds.get("Username", ""), creds.get("Secret", "")
-                if u and p:
-                    basic_auth = "Basic " + base64.b64encode(f"{u}:{p}".encode("utf-8")).decode("ascii")
-        except Exception:
-            pass
-
-if not basic_auth:
-    sys.exit(1)
-
-token_url = f"https://ghcr.io/token?{urllib.parse.urlencode({'service': 'ghcr.io', 'scope': f'repository:{repo}:pull'})}"
-try:
-    req = urllib.request.Request(token_url, headers={"Accept": "application/json", "Authorization": basic_auth})
-    with urllib.request.urlopen(req, timeout=8) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
-        tok = body.get("token") or body.get("access_token")
-        if not tok:
-            sys.exit(1)
-        # Verify the bearer token can actually list tags for this repository
-        t_req = urllib.request.Request(
-            f"https://ghcr.io/v2/{repo}/tags/list?n=1",
-            headers={"Accept": "application/json", "Authorization": f"Bearer {tok}"}
-        )
-        with urllib.request.urlopen(t_req, timeout=8) as t_resp:
-            sys.exit(0 if t_resp.status == 200 else 1)
-except Exception:
-    sys.exit(1)
+    pass
+sys.exit(1)
 PY
     return $?
   fi
   grep -q '"ghcr.io"' "$cfg"
-}
-
-prompt_ghcr_credentials() {
-  local in_repo in_user in_token
-  printf '\n%sInfrastructure / Registry Access Required%s\n' "$B" "$N"
-  read -rp "${C}?${N} Container repository path [${IMAGE_REPO}]: " in_repo || die 'Input closed.'
-  [[ -z $in_repo ]] || IMAGE_REPO="$in_repo"
-
-  read -rp "${C}?${N} GitHub / GHCR username: " in_user || die 'Input closed.'
-  [[ -n $in_user ]] || die 'Username is required.'
-
-  read -rsp "${C}?${N} GitHub Personal Access Token (PAT with read:packages): " in_token || die 'Input closed.'
-  echo
-  [[ -n $in_token ]] || die 'Personal Access Token is required.'
-
-  printf '%s' "$in_token" | docker login ghcr.io -u "$in_user" --password-stdin >/dev/null \
-    || die 'GHCR login failed. Check your username and token.'
 }
 
 # Dynamically query ghcr.io/v2/<repo>/tags/list (and merge locally cached tags as offline fallback).
@@ -1113,30 +921,14 @@ case "${CLI_MODE,,}" in
     ;;
 esac
 
-# Resolve repository path from CLI, properties, or existing .env
-OLD_FULL_IMAGE=$(old EDUINNOVATE_IMAGE)
-if [[ -n $CLI_REPO ]]; then
-  IMAGE_REPO=$CLI_REPO
-elif [[ -n $CLI_PROPS_FILE && -f $CLI_PROPS_FILE ]]; then
-  _prop_repo=$(env_get "$CLI_PROPS_FILE" IMAGE_REPO)
-  [[ -z $_prop_repo ]] || IMAGE_REPO=$_prop_repo
-elif [[ -n $OLD_FULL_IMAGE && $OLD_FULL_IMAGE == *:* ]]; then
-  IMAGE_REPO=${OLD_FULL_IMAGE%:*}
-fi
-
-# Authenticate and verify live access to ghcr.io upfront so we can fetch all repository tags
-if ghcr_verify_access; then
-  success "Authenticated with $IMAGE_REPO (verified saved credentials)."
+# Authenticate with ghcr.io upfront so we can dynamically fetch all repository packages & tags
+if ghcr_is_logged_in; then
+  success 'Authenticated with ghcr.io (using saved credentials).'
 else
-  warn "No valid credentials found for $IMAGE_REPO (missing, expired, or unauthorized)."
+  warn 'Not logged in to ghcr.io yet (needed to fetch private repository tags and pull images).'
   if ((AUTO_MODE == 0 && CLI_YES == 0)); then
-    if confirm 'Enter repository path & GitHub credentials now?'; then
-      prompt_ghcr_credentials
-      if ghcr_verify_access; then
-        success "Authenticated with $IMAGE_REPO."
-      else
-        warn "Credentials saved, but $IMAGE_REPO could not be queried (will fall back to local cache if available)."
-      fi
+    if confirm 'Log in to ghcr.io now?'; then
+      docker login ghcr.io || die 'GHCR login failed. Nothing changed.'
     fi
   fi
 fi
