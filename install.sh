@@ -1,6 +1,134 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-KIT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+# ───────────────────────────── 0. self-bootstrap (curl | bash) ───────
+# Allows running directly via:
+#   curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+#     -H "Accept: application/vnd.github.raw+json" \
+#     https://api.github.com/repos/DipuKumar1997/dev-kit-install/contents/install.sh | bash
+# with zero extra bootstrap files. If supporting files (lib/ui.sh, compose.yaml)
+# are not present alongside this script, download/extract the kit first and re-exec.
+_self_bootstrap() {
+  local script_path="${BASH_SOURCE[0]:-}"
+  local candidate_dir=""
+  if [[ -n $script_path && -f $script_path ]]; then
+    candidate_dir="$(cd -- "$(dirname -- "$script_path")" && pwd)"
+  fi
+
+  if [[ -n $candidate_dir && -f "$candidate_dir/lib/ui.sh" && -f "$candidate_dir/compose.yaml" ]]; then
+    KIT_DIR="$candidate_dir"
+    return 0
+  fi
+
+  # Reconnect stdin to /dev/tty so interactive prompts work when piped via `curl ... | bash`
+  if [[ ! -t 0 && -e /dev/tty ]]; then
+    exec </dev/tty
+  fi
+
+  local infra_repo="${EDUINNOVATE_INFRA_REPO:-DipuKumar1997/dev-kit-install}"
+  local infra_ref="${EDUINNOVATE_INFRA_REF:-main}"
+  local target_base="${EDUINNOVATE_KIT_DIR:-/opt/eduinnovate-kit}"
+  local gh_user="${GITHUB_USER:-token}"
+  local gh_token="${GITHUB_TOKEN:-}"
+
+  printf '\033[1;36m==>\033[0m Bootstrapping Eduinnovate deployment kit...\n'
+  for req in curl tar; do
+    command -v "$req" >/dev/null 2>&1 || {
+      printf '\033[1;31m[ERROR]\033[0m Missing required command: %s\n' "$req" >&2
+      exit 1
+    }
+  done
+
+  local tmp_dir tmp_tar http_code
+  tmp_dir="$(mktemp -d /tmp/eduinnovate-bootstrap.XXXXXX)"
+  tmp_tar="$tmp_dir/kit.tar.gz"
+  trap 'rm -rf "$tmp_dir"' RETURN
+
+  while true; do
+    local api_url="https://api.github.com/repos/${infra_repo}/tarball/${infra_ref}"
+    local curl_args=(-sSL -w '%{http_code}' -o "$tmp_tar" -H 'Accept: application/vnd.github+json')
+    [[ -z $gh_token ]] || curl_args+=(-H "Authorization: Bearer $gh_token")
+
+    http_code="$(curl "${curl_args[@]}" "$api_url" 2>/dev/null || echo '000')"
+    if [[ $http_code == '200' ]] && tar -tzf "$tmp_tar" >/dev/null 2>&1; then
+      break
+    fi
+
+    if [[ $http_code == '401' || $http_code == '403' || $http_code == '404' ]]; then
+      printf '\033[1;33m[WARN]\033[0m  Cannot access infrastructure repository \033[1m%s\033[0m (HTTP %s — private or not found).\n' "$infra_repo" "$http_code"
+    else
+      printf '\033[1;33m[WARN]\033[0m  Failed to download repository \033[1m%s\033[0m (HTTP %s).\n' "$infra_repo" "$http_code"
+    fi
+
+    if [[ ! -t 0 ]]; then
+      printf '\033[1;31m[ERROR]\033[0m Non-interactive session. Export GITHUB_TOKEN (and optionally EDUINNOVATE_INFRA_REPO) and retry.\n' >&2
+      exit 1
+    fi
+
+    local in_repo in_user in_token
+    read -rp "? Infrastructure repository (owner/repo) [$infra_repo]: " in_repo || exit 1
+    [[ -z $in_repo ]] || infra_repo="${in_repo#https://github.com/}"
+    infra_repo="${infra_repo%.git}"
+
+    read -rp "? GitHub username [$gh_user]: " in_user || exit 1
+    [[ -z $in_user ]] || gh_user="$in_user"
+
+    read -rsp "? GitHub Personal Access Token (PAT): " in_token || exit 1
+    printf '\n'
+    [[ -n $in_token ]] && gh_token="$in_token"
+    [[ -n $gh_token ]] || {
+      printf '\033[1;31m[ERROR]\033[0m Personal Access Token is required to access a private repository.\n' >&2
+      exit 1
+    }
+  done
+
+  mkdir -p "$tmp_dir/extracted"
+  tar -xzf "$tmp_tar" --strip-components=1 -C "$tmp_dir/extracted"
+
+  local extracted_kit=""
+  if [[ -f "$tmp_dir/extracted/install.sh" && -f "$tmp_dir/extracted/compose.yaml" ]]; then
+    extracted_kit="$tmp_dir/extracted"
+  else
+    local found_compose
+    found_compose="$(find "$tmp_dir/extracted" -maxdepth 3 -name 'compose.yaml' | head -n1)"
+    [[ -n $found_compose ]] && extracted_kit="$(dirname "$found_compose")"
+  fi
+
+  [[ -n $extracted_kit && -f "$extracted_kit/install.sh" && -f "$extracted_kit/lib/ui.sh" ]] || {
+    printf '\033[1;31m[ERROR]\033[0m Downloaded archive from %s does not contain a valid deployment kit.\n' "$infra_repo" >&2
+    exit 1
+  }
+
+  # Install/refresh kit files on disk while preserving any existing .env, backups, or CREDENTIALS.txt
+  if [[ $EUID -ne 0 ]]; then
+    sudo mkdir -p "$target_base"
+    sudo cp -a "$extracted_kit/." "$target_base/"
+    sudo chmod +x "$target_base/install.sh"
+    [[ ! -f "$target_base/uninstall.sh" ]] || sudo chmod +x "$target_base/uninstall.sh"
+    if [[ -n $gh_user && -n $gh_token ]] && command -v docker >/dev/null 2>&1; then
+      printf '%s' "$gh_token" | sudo docker login ghcr.io -u "$gh_user" --password-stdin >/dev/null 2>&1 || true
+    fi
+    rm -rf "$tmp_dir"
+    trap - RETURN
+    printf '\033[1;32m[SUCCESS]\033[0m Deployment kit ready in %s\n\n' "$target_base"
+    exec sudo bash "$target_base/install.sh" "$@" </dev/tty
+  else
+    mkdir -p "$target_base"
+    cp -a "$extracted_kit/." "$target_base/"
+    chmod +x "$target_base/install.sh"
+    [[ ! -f "$target_base/uninstall.sh" ]] || chmod +x "$target_base/uninstall.sh"
+    if [[ -n $gh_user && -n $gh_token ]] && command -v docker >/dev/null 2>&1; then
+      printf '%s' "$gh_token" | docker login ghcr.io -u "$gh_user" --password-stdin >/dev/null 2>&1 || true
+    fi
+    rm -rf "$tmp_dir"
+    trap - RETURN
+    printf '\033[1;32m[SUCCESS]\033[0m Deployment kit ready in %s\n\n' "$target_base"
+    exec bash "$target_base/install.sh" "$@" </dev/tty
+  fi
+}
+
+KIT_DIR=""
+_self_bootstrap "$@"
 if [[ $EUID -ne 0 ]]; then exec sudo bash "$KIT_DIR/install.sh" "$@"; fi
 # shellcheck source=lib/ui.sh
 source "$KIT_DIR/lib/ui.sh"
@@ -8,7 +136,8 @@ source "$KIT_DIR/lib/ui.sh"
 # Exported shell variables would override .env inside Compose
 unset COMPOSE_PROJECT_NAME COMPOSE_FILE EDUINNOVATE_IMAGE TRAEFIK_IMAGE DOMAIN SITE_NAME ACME_EMAIL DB_ROOT_PASSWORD ADMIN_PASSWORD
 
-IMAGE_REPO=ghcr.io/sanjkoshi/eduinnovate
+DEFAULT_IMAGE_REPO='ghcr.io/sanjkoshi/eduinnovate'
+IMAGE_REPO="$DEFAULT_IMAGE_REPO"
 ENV_FILE="$KIT_DIR/.env"
 PROPS_FILE="$KIT_DIR/deploy.properties"
 LOG="$KIT_DIR/install.log"
@@ -35,6 +164,7 @@ RECOMMENDED_TAG=''
 
 # CLI override variables (empty = not explicitly set via CLI)
 CLI_MODE=''
+CLI_REPO=''
 CLI_TAG=''
 CLI_PROJECT=''
 CLI_DOMAIN=''
@@ -51,7 +181,7 @@ CLI_YES=0
 CLI_PROMPTS=0
 
 usage() {
-  cat <<'EOF'
+  cat <<'USAGE'
 Usage: bash install.sh [OPTIONS]
 
 Modes:
@@ -64,6 +194,7 @@ Modes:
   --prompts                 Use classic step-by-step interactive prompts
 
 Deployment Options:
+  --repo <image_repo>       Container repository (default: ghcr.io/sanjkoshi/eduinnovate)
   --tag <tag>               Image tag to deploy (default: auto-detected latest from GHCR)
   --project <name>          Compose project name (default: eduinnovate)
   --domain <domain>         Public domain (default: test.inovschool.com)
@@ -87,7 +218,7 @@ Examples:
   bash install.sh --mode default
   bash install.sh --mode redeploy --mysql-password 123 --admin-password admin
   bash install.sh --mode redeploy --tag 0.0.2
-EOF
+USAGE
 }
 
 parse_args() {
@@ -95,6 +226,8 @@ parse_args() {
     case "$1" in
       --mode)            [[ $# -ge 2 ]] || die '--mode requires a value'; CLI_MODE=$2; shift 2 ;;
       --mode=*)          CLI_MODE=${1#*=}; shift ;;
+      --repo)            [[ $# -ge 2 ]] || die '--repo requires a value'; CLI_REPO=$2; shift 2 ;;
+      --repo=*)          CLI_REPO=${1#*=}; shift ;;
       --tag)             [[ $# -ge 2 ]] || die '--tag requires a value'; CLI_TAG=$2; shift 2 ;;
       --tag=*)           CLI_TAG=${1#*=}; shift ;;
       --project)         [[ $# -ge 2 ]] || die '--project requires a value'; CLI_PROJECT=$2; shift 2 ;;
@@ -225,7 +358,6 @@ step_progress() {
     now=$(date +%s)
     elapsed=$((now - start_ts))
 
-    # Stream any newly produced lines from the child process
     local total_lines
     total_lines=$(wc -l <"$step_out" 2>/dev/null || echo 0)
     if ((total_lines >= next_line)); then
@@ -236,7 +368,6 @@ step_progress() {
         printf '%s\n' "$line" >>"$LOG"
         printf '  %s│%s %s\n' "$D" "$N" "$line"
 
-        # Milestone detection for Frappe bench / Docker phases
         case "$line" in
           *"Creating Database"*)                ((pct < 15)) && pct=15; phase='Creating database' ;;
           *"Installing frappe"*)                ((pct < 30)) && pct=30; phase='Installing Frappe framework' ;;
@@ -255,7 +386,6 @@ step_progress() {
       next_line=$((total_lines + 1))
     fi
 
-    # Smooth time-based progress interpolation (never hits 100% until command exits 0)
     if ((est_sec > 0)); then
       local time_pct=$(( (elapsed * 95) / est_sec ))
       ((time_pct > 96)) && time_pct=96
@@ -278,7 +408,6 @@ step_progress() {
   now=$(date +%s)
   elapsed=$((now - start_ts))
 
-  # Flush any final lines written right before process exit
   local final_lines
   final_lines=$(wc -l <"$step_out" 2>/dev/null || echo 0)
   if ((final_lines >= next_line)); then
@@ -308,30 +437,89 @@ step_progress() {
   success "$msg (${elapsed}s)"
 }
 
-# Check whether Docker already has saved credentials for ghcr.io
-ghcr_is_logged_in() {
+# Verify that Docker has valid, working credentials for the target GHCR repository
+ghcr_verify_access() {
+  local repo_path="${IMAGE_REPO#ghcr.io/}"
   local cfg="${DOCKER_CONFIG:-/root/.docker}/config.json"
   [[ -f $cfg ]] || return 1
+
   if command -v python3 >/dev/null 2>&1; then
-    python3 - "$cfg" <<'PY' >/dev/null 2>&1
-import json, sys
+    python3 - "$repo_path" "$cfg" <<'PY' >/dev/null 2>&1
+import base64, json, os, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
+
+repo, cfg_file = sys.argv[1], sys.argv[2]
 try:
-    with open(sys.argv[1], "r", encoding="utf-8") as f:
+    with open(cfg_file, "r", encoding="utf-8") as f:
         data = json.load(f)
-    auths = data.get("auths") or {}
-    for key in ("ghcr.io", "https://ghcr.io", "https://ghcr.io/v1/", "https://ghcr.io/v2/"):
-        entry = auths.get(key)
-        if isinstance(entry, dict) and (entry.get("auth") or entry.get("identitytoken")):
-            sys.exit(0)
-    if (data.get("credHelpers") or {}).get("ghcr.io") or data.get("credsStore"):
-        sys.exit(0)
 except Exception:
-    pass
-sys.exit(1)
+    sys.exit(1)
+
+basic_auth = None
+auths = data.get("auths") or {}
+for key in ("ghcr.io", "https://ghcr.io", "https://ghcr.io/v1/", "https://ghcr.io/v2/"):
+    entry = auths.get(key)
+    if isinstance(entry, dict):
+        if entry.get("auth"):
+            basic_auth = "Basic " + entry["auth"].strip()
+            break
+        if entry.get("username") and entry.get("password"):
+            raw = f"{entry['username']}:{entry['password']}".encode("utf-8")
+            basic_auth = "Basic " + base64.b64encode(raw).decode("ascii")
+            break
+
+if not basic_auth:
+    helper = (data.get("credHelpers") or {}).get("ghcr.io") or data.get("credsStore")
+    if helper:
+        try:
+            proc = subprocess.run([f"docker-credential-{helper}", "get"], input="ghcr.io\n", text=True, capture_output=True, timeout=5)
+            if proc.returncode == 0:
+                creds = json.loads(proc.stdout)
+                u, p = creds.get("Username", ""), creds.get("Secret", "")
+                if u and p:
+                    basic_auth = "Basic " + base64.b64encode(f"{u}:{p}".encode("utf-8")).decode("ascii")
+        except Exception:
+            pass
+
+if not basic_auth:
+    sys.exit(1)
+
+token_url = f"https://ghcr.io/token?{urllib.parse.urlencode({'service': 'ghcr.io', 'scope': f'repository:{repo}:pull'})}"
+try:
+    req = urllib.request.Request(token_url, headers={"Accept": "application/json", "Authorization": basic_auth})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+        tok = body.get("token") or body.get("access_token")
+        if not tok:
+            sys.exit(1)
+        t_req = urllib.request.Request(
+            f"https://ghcr.io/v2/{repo}/tags/list?n=1",
+            headers={"Accept": "application/json", "Authorization": f"Bearer {tok}"}
+        )
+        with urllib.request.urlopen(t_req, timeout=8) as t_resp:
+            sys.exit(0 if t_resp.status == 200 else 1)
+except Exception:
+    sys.exit(1)
 PY
     return $?
   fi
   grep -q '"ghcr.io"' "$cfg"
+}
+
+prompt_ghcr_credentials() {
+  local in_repo in_user in_token
+  printf '\n%sInfrastructure / Registry Access Required%s\n' "$B" "$N"
+  read -rp "${C}?${N} Container repository path [${IMAGE_REPO}]: " in_repo || die 'Input closed.'
+  [[ -z $in_repo ]] || IMAGE_REPO="$in_repo"
+
+  read -rp "${C}?${N} GitHub / GHCR username: " in_user || die 'Input closed.'
+  [[ -n $in_user ]] || die 'Username is required.'
+
+  read -rsp "${C}?${N} GitHub Personal Access Token (PAT with read:packages): " in_token || die 'Input closed.'
+  echo
+  [[ -n $in_token ]] || die 'Personal Access Token is required.'
+
+  printf '%s' "$in_token" | docker login ghcr.io -u "$in_user" --password-stdin >/dev/null \
+    || die 'GHCR login failed. Check your username and token.'
 }
 
 # Dynamically query ghcr.io/v2/<repo>/tags/list (and merge locally cached tags as offline fallback).
@@ -503,7 +691,6 @@ PY
     return 0
   fi
 
-  # Pure shell fallback if python3 is unavailable
   printf '%s\n' "$extra_tags" | awk 'NF && $1 != "<none>"' | sort -Vr -u
 }
 
@@ -518,7 +705,6 @@ discover_repository_tags() {
 
   if ((${#AVAILABLE_TAGS[@]} > 0)); then
     LATEST_TAG=${AVAILABLE_TAGS[0]}
-    # Prefer the highest concrete version tag over literal 'latest' if both exist
     if [[ ${LATEST_TAG,,} == latest && ${#AVAILABLE_TAGS[@]} -gt 1 ]]; then
       LATEST_TAG=${AVAILABLE_TAGS[1]}
     fi
@@ -549,7 +735,6 @@ show_available_tags() {
   printf '\n'
 }
 
-# Resolve user input that may be either a 1-based index from AVAILABLE_TAGS or an explicit tag string
 resolve_tag_choice() {
   local input=$1
   if [[ $input =~ ^[0-9]+$ ]] && ((input >= 1 && input <= ${#AVAILABLE_TAGS[@]})); then
@@ -559,9 +744,6 @@ resolve_tag_choice() {
   fi
 }
 
-# step_docker_pull "Description" IMAGE_REF
-# Runs `docker pull` directly attached to the terminal so Docker renders native
-# parallel per-layer progress bars in place (no line-by-line spam).
 step_docker_pull() {
   local msg=$1 image_ref=$2 rc=0 start_ts now elapsed
   info "$msg..."
@@ -582,10 +764,6 @@ step_docker_pull() {
   success "$msg (${elapsed}s)"
 }
 
-# step_compose_pull "Description" SERVICE...
-# Runs `docker compose pull` directly attached to the terminal so Docker Compose
-# renders native live updating progress bars for Redis, MariaDB, and Traefik
-# instead of flooding the terminal with repeated `Downloading X.XXXMB` lines.
 step_compose_pull() {
   local msg=$1 rc=0 start_ts now elapsed
   shift
@@ -608,7 +786,6 @@ step_compose_pull() {
 
 valid_password() { [[ -n $1 && $1 != *[\'\\[:space:]]* ]]; }
 
-# new_password VAR "Label" "default_value"
 new_password() {
   local p1 p2 def=${3:-}
   while true; do
@@ -748,7 +925,6 @@ show_properties_summary() {
   printf '%s└──────────────────────────────────────────────────────────────%s\n\n' "$C" "$N"
 }
 
-# Automatically reset MariaDB root password via temporary --skip-grant-tables container
 reset_mariadb_root_password() {
   local target_pw=$1
   local db_cid db_img escaped_pw ready=0 i
@@ -782,10 +958,9 @@ reset_mariadb_root_password() {
     die "Temporary recovery MariaDB container did not start in time."
   fi
 
-  # Escape single quotes for SQL literal
   escaped_pw=${target_pw//\'/\'\'}
   info "Updating MariaDB root credentials for localhost and %..."
-  docker exec -i "$TEMP_DB_CONTAINER" mariadb -u root <<EOF >/dev/null
+  docker exec -i "$TEMP_DB_CONTAINER" mariadb -u root <<SQL >/dev/null
 FLUSH PRIVILEGES;
 CREATE USER IF NOT EXISTS 'root'@'localhost' IDENTIFIED BY '${escaped_pw}';
 CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED BY '${escaped_pw}';
@@ -794,7 +969,7 @@ ALTER USER 'root'@'%' IDENTIFIED BY '${escaped_pw}';
 GRANT ALL PRIVILEGES ON *.* TO 'root'@'localhost' WITH GRANT OPTION;
 GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION;
 FLUSH PRIVILEGES;
-EOF
+SQL
 
   docker rm -f "$TEMP_DB_CONTAINER" >/dev/null 2>&1 || true
   TEMP_DB_CONTAINER=''
@@ -875,7 +1050,7 @@ for c in docker openssl flock; do command -v "$c" >/dev/null || die "Missing com
 docker info >/dev/null 2>&1 || die 'Docker daemon is not running.'
 docker compose version >/dev/null 2>&1 || die 'The Docker Compose plugin is required.'
 exec 9>"$KIT_DIR/.lock"; flock -n 9 || die 'Another installer is already running.'
-chmod 644 "$KIT_DIR/mysql-client.cnf"   # must be readable by the frappe user (uid 1000)
+chmod 644 "$KIT_DIR/mysql-client.cnf"
 success 'Docker and Compose are ready.'
 
 # ───────────────────────────── 2. configuration & dynamic tags ───────
@@ -890,7 +1065,6 @@ elif [[ -f $ENV_FILE ]]; then
 fi
 old() { [[ -n $SOURCE_ENV ]] && env_get "$SOURCE_ENV" "$1" || true; }
 
-# Determine execution mode (automated vs manual properties vs interactive prompts)
 AUTO_MODE=0
 EDIT_PROPS_NOW=0
 FORCED_MODE_NUM=''
@@ -914,26 +1088,38 @@ case "${CLI_MODE,,}" in
     EDIT_PROPS_NOW=1
     ;;
   manual|'')
-    # Default interactive mode: discover tags, generate deploy.properties & allow single-step confirm/select
     ;;
   *)
     die "Invalid --mode '$CLI_MODE'. Use: default, manual, edit, redeploy, new, or separate."
     ;;
 esac
 
-# Authenticate with ghcr.io upfront so we can dynamically fetch all repository packages & tags
-if ghcr_is_logged_in; then
-  success 'Authenticated with ghcr.io (using saved credentials).'
+OLD_FULL_IMAGE=$(old EDUINNOVATE_IMAGE)
+if [[ -n $CLI_REPO ]]; then
+  IMAGE_REPO=$CLI_REPO
+elif [[ -n $CLI_PROPS_FILE && -f $CLI_PROPS_FILE ]]; then
+  _prop_repo=$(env_get "$CLI_PROPS_FILE" IMAGE_REPO)
+  [[ -z $_prop_repo ]] || IMAGE_REPO=$_prop_repo
+elif [[ -n $OLD_FULL_IMAGE && $OLD_FULL_IMAGE == *:* ]]; then
+  IMAGE_REPO=${OLD_FULL_IMAGE%:*}
+fi
+
+if ghcr_verify_access; then
+  success "Authenticated with $IMAGE_REPO (verified saved credentials)."
 else
-  warn 'Not logged in to ghcr.io yet (needed to fetch private repository tags and pull images).'
+  warn "No valid credentials found for $IMAGE_REPO (missing, expired, or unauthorized)."
   if ((AUTO_MODE == 0 && CLI_YES == 0)); then
-    if confirm 'Log in to ghcr.io now?'; then
-      docker login ghcr.io || die 'GHCR login failed. Nothing changed.'
+    if confirm 'Enter repository path & GitHub credentials now?'; then
+      prompt_ghcr_credentials
+      if ghcr_verify_access; then
+        success "Authenticated with $IMAGE_REPO."
+      else
+        warn "Credentials saved, but $IMAGE_REPO could not be queried (will fall back to local cache if available)."
+      fi
     fi
   fi
 fi
 
-# Detect existing project & currently installed tag on this server/machine
 DETECTED_PROJECT=${CLI_PROJECT:-$(old COMPOSE_PROJECT_NAME)}
 DETECTED_PROJECT=${DETECTED_PROJECT:-$DEFAULT_PROJECT}
 DETECTED_EXISTING=0
@@ -947,10 +1133,8 @@ if [[ -n $OLD_CID ]]; then
 fi
 OLD_TAG=''; [[ $OLD_REF != *:* ]] || OLD_TAG=${OLD_REF##*:}
 
-# Dynamically discover all available tags from ghcr.io/sanjkoshi/eduinnovate (and local cache)
 discover_repository_tags
 
-# Determine smart recommended tag by comparing server's installed version against GHCR tags
 RECOMMENDED_TAG=$LATEST_TAG
 if [[ $DETECTED_EXISTING == 1 && -n $OLD_TAG ]]; then
   if [[ -z $LATEST_TAG || $OLD_TAG == "$LATEST_TAG" ]]; then
@@ -971,7 +1155,6 @@ fi
 
 show_available_tags "$OLD_TAG"
 
-# Initialize property defaults dynamically from GHCR + .env / running state
 PROP_MODE=${FORCED_MODE_NUM:-$([[ -n $SOURCE_ENV || $DETECTED_EXISTING == 1 ]] && echo 3 || echo 1)}
 PROP_PROJECT=$DETECTED_PROJECT
 PROP_TAG=$RECOMMENDED_TAG
@@ -988,12 +1171,10 @@ PROP_RECREATE='false'
 PROP_PREVIOUS_ENV=$SOURCE_ENV
 PROP_RESTORE_BACKUP=''
 
-# Load any user-supplied properties file if passed via --properties
 if [[ -n $CLI_PROPS_FILE && -f $CLI_PROPS_FILE ]]; then
   load_properties "$CLI_PROPS_FILE"
 fi
 
-# Apply explicit CLI flags over defaults
 [[ -z $FORCED_MODE_NUM ]]   || PROP_MODE=$FORCED_MODE_NUM
 [[ -z $CLI_PROJECT ]]       || PROP_PROJECT=$CLI_PROJECT
 [[ -z $CLI_TAG ]]           || PROP_TAG=$CLI_TAG
@@ -1009,7 +1190,6 @@ fi
 [[ -z $CLI_RECREATE ]]      || PROP_RECREATE=$CLI_RECREATE
 [[ -z $CLI_AUTO_RESET_DB ]] || PROP_AUTO_RESET_DB=$CLI_AUTO_RESET_DB
 
-# If still no tag (e.g., offline first-time install with no --tag), prompt once if interactive
 if [[ -z $PROP_TAG ]]; then
   if ((AUTO_MODE == 0 && CLI_YES == 0)); then
     ask PROP_TAG 'Enter image tag to deploy (e.g. 0.0.2)' ''
@@ -1019,7 +1199,6 @@ if [[ -z $PROP_TAG ]]; then
   fi
 fi
 
-# Write dynamic deploy.properties in root kit directory
 write_properties "$PROPS_FILE"
 info "Created dynamic properties file: $PROPS_FILE"
 
@@ -1047,7 +1226,6 @@ elif ((AUTO_MODE == 0 && CLI_YES == 0 && CLI_PROMPTS == 0)); then
     info "Selected version tag: $PROP_TAG"
   fi
 elif ((CLI_PROMPTS == 1)); then
-  # Classic interactive prompt mode (pre-populated from dynamic GHCR discovery & deploy.properties)
   echo '  1) New individual deployment'
   echo '  2) New separate deployment (team or another person)'
   echo '  3) Update / redeploy an existing deployment'
@@ -1068,7 +1246,6 @@ else
   show_properties_summary
 fi
 
-# Re-apply explicit CLI flags so CLI flags always take highest precedence
 [[ -z $FORCED_MODE_NUM ]]   || PROP_MODE=$FORCED_MODE_NUM
 [[ -z $CLI_PROJECT ]]       || PROP_PROJECT=$CLI_PROJECT
 [[ -z $CLI_TAG ]]           || PROP_TAG=$CLI_TAG
@@ -1081,7 +1258,6 @@ fi
 [[ -z $CLI_RECREATE ]]      || PROP_RECREATE=$CLI_RECREATE
 [[ -z $CLI_AUTO_RESET_DB ]] || PROP_AUTO_RESET_DB=$CLI_AUTO_RESET_DB
 
-# Map properties into validated runtime variables
 MODE=$PROP_MODE
 [[ $MODE =~ ^[123]$ ]] || die "Invalid MODE '$MODE' in deploy.properties (must be 1, 2, or 3)."
 
@@ -1116,7 +1292,6 @@ ACME_EMAIL=$PROP_ACME_EMAIL
 [[ $ACME_EMAIL =~ ^[^[:space:]\'@]+@[^[:space:]\'@]+\.[^[:space:]\'@]+$ ]] || die "Invalid ACME_EMAIL '$ACME_EMAIL'."
 TRAEFIK_IMAGE=${PROP_TRAEFIK_IMAGE:-$DEFAULT_TRAEFIK}
 
-# Re-inspect OLD_CID/OLD_TAG in case PROJECT changed inside deploy.properties
 OLD_CID=$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" --filter label=com.docker.compose.service=backend | head -n1)
 OLD_ID='' OLD_REF=$(old EDUINNOVATE_IMAGE)
 if [[ -n $OLD_CID ]]; then
@@ -1217,8 +1392,6 @@ docker run --rm --entrypoint test "$IMAGE" -d /home/frappe/frappe-bench/apps/edu
   || die 'This image does not contain the eduinnovate app. Nothing changed.'
 success "Image ready: $IMAGE"
 
-# Pre-pull supporting service images (Redis, MariaDB, Traefik) directly attached to the TTY
-# so Docker renders native live updating progress bars without line-by-line log spam.
 TMP_ENV=$(mktemp "$KIT_DIR/.env.tmp.XXXXXX"); write_env "$TMP_ENV"; ACTIVE_ENV=$TMP_ENV
 dc config -q || die 'Compose configuration is invalid.'
 step_compose_pull 'Pulling supporting service images (Redis, MariaDB, Traefik)' redis-cache redis-queue db traefik
@@ -1226,7 +1399,6 @@ step_compose_pull 'Pulling supporting service images (Redis, MariaDB, Traefik)' 
 # ───────────────────────────── 5. data services ──────────────────────
 stage 'Starting MariaDB and Redis'
 
-# A new database must have its password saved before it is initialised
 if [[ $EXISTING == 0 ]]; then cp -p "$TMP_ENV" "$ENV_FILE"; fi
 if [[ $EXISTING == 1 ]]; then
   for s in "${APP_SERVICES[@]}"; do
@@ -1238,7 +1410,6 @@ fi
 step 'Starting Redis services' dc up -d --wait redis-cache redis-queue
 step 'Starting MariaDB service' dc up -d db
 
-# Wait for MariaDB container process to be accepting connections (before password-dependent healthcheck)
 DB_UP=0
 for _ in $(seq 1 45); do
   if dc exec -T db mariadb-admin ping -h localhost --silent >/dev/null 2>&1 || \
@@ -1267,7 +1438,6 @@ else
   success 'MariaDB root password verified.'
 fi
 
-# Back up with the OLD code before anything is changed
 if [[ $EXISTING == 1 ]]; then
   [[ -z $OLD_ID ]] || sed -i "s|^EDUINNOVATE_IMAGE=.*|EDUINNOVATE_IMAGE='$OLD_ID'|" "$TMP_ENV"
   STATE=$(site_state)
@@ -1383,7 +1553,6 @@ MariaDB database (not for web login)
 CRED
 chmod 600 "$KIT_DIR/CREDENTIALS.txt"
 
-# Remove temporary deploy.properties file after deployment completes
 if ((DELETE_PROPS_AFTER == 1 && KEEP_PROPS == 0)) && [[ -f $PROPS_FILE ]]; then
   rm -f "$PROPS_FILE"
   info "Removed temporary properties file: $(basename "$PROPS_FILE")"
