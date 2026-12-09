@@ -1,0 +1,4 @@
+# The MariaDB 10.6 container has no TLS; the newer client in the app image requires it by default.
+# Traffic stays on the private Compose network and port 3306 is not published.
+[client]
+skip-ssl

@@ -1,0 +1,158 @@
+name: ${COMPOSE_PROJECT_NAME:-eduinnovate}
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "5" }
+
+x-base: &base
+  restart: unless-stopped
+  networks: [frappe_network]
+  logging: *logging
+
+x-app: &app
+  <<: *base
+  image: ${EDUINNOVATE_IMAGE:?run ./install.sh}
+  volumes:
+    - sites:/home/frappe/frappe-bench/sites
+    - logs:/home/frappe/frappe-bench/logs
+    - ./mysql-client.cnf:/home/frappe/.my.cnf:ro
+
+x-redis-env: &redis_env
+  FRAPPE_REDIS_CACHE: redis://redis-cache:6379
+  FRAPPE_REDIS_QUEUE: redis://redis-queue:6379
+
+services:
+  traefik:
+    <<: *base
+    image: ${TRAEFIK_IMAGE:-traefik:v3.6}
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.constraints=Label(`com.docker.compose.project`,`${COMPOSE_PROJECT_NAME:-eduinnovate}`)
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      - --certificatesresolvers.le.acme.email=${ACME_EMAIL:?}
+      - --certificatesresolvers.le.acme.storage=/certificates/acme.json
+      - --certificatesresolvers.le.acme.httpchallenge=true
+      - --certificatesresolvers.le.acme.httpchallenge.entrypoint=web
+      - --log.level=INFO
+    ports: ["80:80", "443:443"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - cert-data:/certificates
+
+  db:
+    <<: *base
+    image: mariadb:10.6
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-character-set-client-handshake
+      - --skip-innodb-read-only-compressed
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?}
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -p\"$${MYSQL_ROOT_PASSWORD}\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 30s
+    volumes: [db-data:/var/lib/mysql]
+
+  redis-queue:
+    <<: *base
+    image: redis:6.2-alpine
+    volumes: [redis-queue-data:/data]
+
+  redis-cache:
+    <<: *base
+    image: redis:6.2-alpine
+
+  configurator:
+    <<: *app
+    restart: "no"
+    entrypoint: [bash, -c]
+    command:
+      - |
+        set -e
+        ls -1 apps > sites/apps.txt
+        bench set-config -g db_host "$$DB_HOST"
+        bench set-config -gp db_port "$$DB_PORT"
+        bench set-config -g redis_cache "redis://$$REDIS_CACHE"
+        bench set-config -g redis_queue "redis://$$REDIS_QUEUE"
+        bench set-config -g redis_socketio "redis://$$REDIS_QUEUE"
+        bench set-config -gp socketio_port "$$SOCKETIO_PORT"
+        if [ -x /usr/bin/chromium-headless-shell ]; then
+          bench set-config -g chromium_path /usr/bin/chromium-headless-shell
+        fi
+    environment:
+      DB_HOST: db
+      DB_PORT: "3306"
+      REDIS_CACHE: redis-cache:6379
+      REDIS_QUEUE: redis-queue:6379
+      SOCKETIO_PORT: "9000"
+
+  backend:
+    <<: *app
+    environment:
+      DB_HOST: db
+      DB_PORT: "3306"
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?}
+
+  websocket:
+    <<: *app
+    command: [node, /home/frappe/frappe-bench/apps/frappe/socketio.js]
+    environment: *redis_env
+
+  frontend:
+    <<: *app
+    command: [nginx-entrypoint.sh]
+    depends_on: [backend, websocket]
+    environment:
+      BACKEND: backend:8000
+      SOCKETIO: websocket:9000
+      FRAPPE_SITE_NAME_HEADER: ${SITE_NAME:?}
+      UPSTREAM_REAL_IP_ADDRESS: 127.0.0.1
+      UPSTREAM_REAL_IP_HEADER: X-Forwarded-For
+      UPSTREAM_REAL_IP_RECURSIVE: "off"
+      PROXY_READ_TIMEOUT: "120"
+      CLIENT_MAX_BODY_SIZE: 50m
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.frontend-http.rule=Host(`${DOMAIN:?}`)
+      - traefik.http.routers.frontend-http.entrypoints=web
+      - traefik.http.routers.frontend-http.middlewares=https-redirect
+      - traefik.http.routers.frontend.rule=Host(`${DOMAIN:?}`)
+      - traefik.http.routers.frontend.entrypoints=websecure
+      - traefik.http.routers.frontend.tls=true
+      - traefik.http.routers.frontend.tls.certresolver=le
+      - traefik.http.services.frontend.loadbalancer.server.port=8080
+      - traefik.http.middlewares.https-redirect.redirectscheme.scheme=https
+      - traefik.http.middlewares.https-redirect.redirectscheme.permanent=true
+
+  queue-long:
+    <<: *app
+    command: [bench, worker, --queue, "long,default,short"]
+    environment: *redis_env
+
+  queue-short:
+    <<: *app
+    command: [bench, worker, --queue, "short,default"]
+    environment: *redis_env
+
+  scheduler:
+    <<: *app
+    command: [bench, schedule]
+
+volumes:
+  db-data:
+  redis-queue-data:
+  sites:
+  logs:
+  cert-data:
+
+networks:
+  frappe_network:
+    driver: bridge
